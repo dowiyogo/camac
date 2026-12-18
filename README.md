@@ -145,6 +145,8 @@ The repository contains two generations of the module driver layer:
 camac/
 ├── README.md                              # Project documentation
 ├── .gitignore                             # Ignore rules for build outputs, logs, swaps, credentials
+├── config/                                # Consolidated hardware & network configuration (JSON)
+│   └── camac_crate.json                   # Crate inventory, controller IP, slot map & 3420/10 metadata
 ├── activity/                              # Na-22 coincidence activity measurement suite (legacy paths)
 │   ├── Makefile                           # Builds na22 and optional ROOT targets
 │   ├── na22activity.c                     # Na-22 coincidence + dead-time activity DAQ
@@ -206,8 +208,9 @@ camac/
     │   ├── jenet_block_test/              # Block transfer tests (CAEN C1205 & C219)
     │   ├── jenet_cfsa_test/               # ASCII vs binary CFSA benchmark
     │   └── jenet_irq_test/                # LAM/COMBO/DEFAULT IRQ callback test
-    ├── modules/                           # Refactored per-module C drivers
+    ├── modules/                           # Refactored per-module C drivers & runtime config loader
     │   ├── caen_c111c.{c,h}
+    │   ├── camac_config.{c,h}             # Pure-C JSON loader for config/camac_crate.json
     │   ├── lecroy_2228A.{c,h}
     │   ├── lecroy_2249A.{c,h}
     │   ├── lecroy_2323A.{c,h}
@@ -265,7 +268,7 @@ cd espectros
 make
 ```
 
-> **Path portability**: `espectros/Makefile` currently hardcodes `libPath = /home/xplus/camac/programs/crate_lib/crate_lib` and `libPath_modules = /home/xplus/camac/programs/modules`. Update those two variables if the repository is cloned to a different path.
+`espectros/Makefile` uses relative paths (`../programs/crate_lib/crate_lib` and `../programs/modules`) and links `camac_config.c` so `spectra` reads the controller IP and slot numbers from `config/camac_crate.json` at runtime without recompiling.
 
 ### 6.3 Building `jsm` (Jenet Script Manager)
 
@@ -304,7 +307,7 @@ make rootdraw      # Builds SpectrumDraw.C viewer
 | Directory | Default Target | Additional Targets | Out-of-the-Box Build Status |
 | :--- | :--- | :--- | :--- |
 | `programs/crate_lib/` | `jenet_cfsa_test_lx`, `jenet_irq_test_lx`, `jenet_bin_test_lx`, `jenet_block_test_lx` | `clean` | Builds cleanly (`jenet_block_test_lx` links wrong object; see 6.1) |
-| `espectros/` | `spectra` | `rootprogram`, `rootdraw`, `visualspectrum` (missing `.C`), `clean` | `spectra` builds on `/home/xplus/camac`; update `libPath` elsewhere |
+| `espectros/` | `spectra` | `rootprogram`, `rootdraw`, `visualspectrum` (missing `.C`), `clean` | `spectra` builds out of the box using relative paths and `config/camac_crate.json` |
 | `activity/` | `na22` | `rootprogram` (broken C++), `histo_rimsky` (missing `.C`), `visualspectrum` (missing `.C`), `clean` | Requires overriding `libPath` and `libPath_lecroy` |
 | `activity/Lecroy/clock/` | `test_function`, `read_clock` | Same ROOT targets as `activity/` | Requires overriding `libPath` and `libPath_lecroy` |
 | `jsm/` | `spectra` (no `espectro.c` in `jsm/`) | `socket`, `rootprogram`, `visualspectrum` (missing `.C`), `clean` | Only `socket` and `rootprogram` have matching sources (requires ROOT) |
@@ -316,35 +319,88 @@ make rootdraw      # Builds SpectrumDraw.C viewer
 
 ## 7. Configuration
 
-Most network addresses, CAMAC station numbers (`N`), and subaddresses (`A`) are currently compiled into the source files rather than read from an external configuration file.
+Active crate inventory, controller networking, and module-specific physical/CAMAC settings are consolidated in a single versioned configuration file: **`config/camac_crate.json`**, loaded at runtime by `programs/modules/camac_config.{c,h}` and `programs/modules/lecroy_3420.{c,h}` (pure C, no external JSON libraries). Changes to IP addresses, module station assignments, or CFD registers take effect **without recompiling** (pass a custom path as `argv[1]`, set the `CAMAC_CONFIG` environment variable, or edit `config/camac_crate.json` in place).
 
-### 7.1 Network Addresses & Ports
+### 7.1 Current CAMAC Crate Inventory & Network Configuration (`config/camac_crate.json`)
 
-| Parameter | Value in Code | Where Configured |
-| :--- | :--- | :--- |
-| C111C ASCII command port (`CMD_PORT`) | TCP `2000` | `crate_lib.h`, `jsm/src/jsm.h` |
-| C111C Binary ESONE port (`BIN_PORT`) | TCP `2001` | `crate_lib.h` |
-| C111C Asynchronous IRQ port (`IRQ_PORT`) | TCP `2002` | `crate_lib.h` |
-| Lua-to-host TCP stream port | TCP `6666` | `jsm/server.cc`, `jsm/espectro.lua`, `jsm/espectro_rene.lua` |
-| Crate IP in `espectros/espectro.c` | `192.168.1.105` | Hardcoded in `Linit(...)` |
-| Crate IP in `activity/na22activity.c`, `clock/*`, `espectro.back` | `192.168.1.102` | Hardcoded in `Linit(...)` / `CROPEN(...)` |
-| Crate IP in `programs/measure/{measure,espectro}.c` | `192.168.1.101` | Hardcoded in `Linit(...)` |
-| Default Crate IP in `programs/{first,test}` & `crate_lib` tests | `192.168.0.98` | Overridable via `argv[1]` |
-| Host IP in `jsm/espectro_rene.lua` | `192.168.1.11` | Hardcoded in `connect(...)` |
+- **CAMAC Crate**: **DSP Technology Model 416** (25-slot IEEE 583 crate: normal stations `1–23`, control stations `24–25`).
+- **Ethernet Controller**: **CAEN Mod. C111C** occupying physical slots `24–25` at **`192.168.1.105`** (TCP `2000` ASCII, `2001` Binary ESONE, `2002` IRQ).
 
-### 7.2 Crate Slot (`N`) and Subaddress (`A`) Assignments
+| Physical Slot(s) | Width | Effective CAMAC `N` | Logical ID (`camac_crate.json`) | Manufacturer | Model | Function | Associated Driver |
+| :--- | :---: | :---: | :--- | :--- | :--- | :--- | :--- |
+| `14` | 1 | `N = 14` | `tdc_2228a` | LeCroy | `2228A` | Octal TDC | `programs/modules/lecroy_2228A.{c,h}` |
+| `15` | 1 | `N = 15` | `clock_8501` | LeCroy | `8501` | Programmable 3-Speed Clock Generator | `programs/modules/lecroy_8501.{c,h}` |
+| `16` | 1 | `N = 16` | `scaler_2551` | LeCroy | `2551` | 12-Channel 24-bit Scaler | `programs/modules/lecroy_2551.{c,h}` |
+| `17` | 1 | `N = 17` | `fera_4300b` | LeCroy | `4300B` | 16-Channel FERA ADC | `programs/modules/lecroy_4300B.{c,h}` |
+| `18` | 1 | `N = 18` | `qdc_2249a_1` | LeCroy | `2249A` | 12-Channel Charge-Integrating ADC (QDC) | `programs/modules/lecroy_2249A.{c,h}` |
+| `19` | 1 | `N = 19` | `qdc_2249a_2` | LAB | `2249A` | 12-Channel ADC (2249A-compatible) | `programs/modules/lecroy_2249A.{c,h}` |
+| `20` | 1 | `N = 20` | `cfd_3420` | LeCroy | `3420/10` | 16-Channel Constant Fraction Discriminator | `programs/modules/lecroy_3420.{c,h}` |
+| `21` | 1 | `N = 21` | `nim_out_or1320` | CES | `OR 1320` | 16-Bit NIM Output Register | `programs/modules/OR_1320.{c,h}` |
+| `22–23` | 2 | `N = 23`\* | `gate_2323` | LeCroy | `2323` | Programmable Dual Gate & Delay Generator | `programs/modules/lecroy_2323A.{c,h}` |
+| `24–25` | 2 | Control (`N/A`) | *(controller)* | CAEN | `C111C` | Ethernet CAMAC Crate Controller (`192.168.1.105`) | `programs/modules/caen_c111c.{c,h}` |
 
-| Program / Driver | Slot (`N`) | Subaddress (`A`) | Hardware Role |
+> \* **Double-width station addressing**: Under IEEE Std 583 / EUR 4100e (and standard LeCroy double-width packaging), a double-width normal module occupying physical slots `22–23` engages the Dataway via its single 86-pin edge connector on the **rightmost station (`N = 23`)**. You can verify the active slot on the live crate with `CSCAN()` or `LreadGate()`; if a unit uses the left station instead, change `"effective_n"` in `config/camac_crate.json` without recompiling. The **CAEN C111C** occupies dedicated Control Station `25` plus slot `24` (`datasheet/C111C.pdf` p. 6–7) and is addressed over Ethernet rather than as a normal `N = 1..23` module.
+
+### 7.2 Legacy Programs with Compiled-In Addresses & Slots
+
+Older standalone programs under `activity/`, `programs/{first,measure,test}/`, and `jsm/` still embed historical IPs and slot numbers directly in their source files:
+
+| Program / Script | Hardcoded Crate / Host IP | Hardcoded Slot (`N`) / Subaddress (`A`) | Notes |
 | :--- | :--- | :--- | :--- |
-| `espectros/espectro.c` (current) | `21` | `0` | CES `OR 1320` NIM Output Register (pulse mode enabled, selective set `word = 0xFFFF`) |
-| `espectros/espectro.back2` | `11` | `11` | LeCroy 2249A QDC channel 11 (commented channels `A=1`, `A=4` for SiPM/PMT) |
-| `activity/na22activity.c` | `9` | `2, 3` | LeCroy 8501 Clock (set to 10 kHz for dead-time measurement) |
-| `activity/na22activity.c` | `10` | `0, 1, 2, 3, 11` | LeCroy 2551 Scaler (`A=0` live-time pulse gen, `A=1` coincidence, `A=2` PMT1, `A=3` PMT2, `A=11` dead-time clock) |
-| `activity/na22activity.c` | `11` | `10, 11` | LeCroy 2249A QDC (PMT1 & PMT2 coincidence channels) |
-| `programs/modules/lecroy_2249A.h` | `20`, `22` (`QDCn1`, `QDCn2`) | `0..11` | Dual-module readout in `Lreadall()` and `LreadBLOCK()` |
-| `programs/measure/measure.c` | `6` | `11` | LeCroy 2249A QDC read with VETO off/on |
-| `programs/test/test.c` | `6` | user input | `F(25)` test + `F(0)` readout |
-| `jsm/espectro_rene.lua` | `3`, `5`, `6`, `7` | various | `N=3` LeCroy 2323A Gate, `N=5` `OR_1320`, `N=6,7` LeCroy 2249A QDCs (`A=3..11`, `A=4..11`) |
+| `espectros/espectro.c` | Loaded from `config/camac_crate.json` (`192.168.1.105`) | Loaded from `config/camac_crate.json` (`nim_out_or1320` → `N=21`, `qdc_2249a_1/2` → `N=18, 19`) | Runtime-configurable via `argv[1]` or `CAMAC_CONFIG` |
+| `espectros/espectro.back2` | `192.168.1.105` | `N=11`, `A=11` | Legacy backup single-channel QDC DAQ |
+| `activity/na22activity.c` | `192.168.1.102` | `N=9` (8501), `N=10` (2551), `N=11` (2249A) | Legacy coincidence + dead-time DAQ |
+| `programs/measure/measure.c` | `192.168.1.101` | `N=6`, `A=11` | Legacy VETO off/on QDC measurement |
+| `programs/{first,test}` & `crate_lib` tests | `192.168.0.98` (override via `argv[1]`) | `N=6` (`test.c`), `N=11`/`12`/`20` (`crate_lib` tests) | Diagnostic utilities |
+| `jsm/espectro_rene.lua` | Host `192.168.1.11:6666` | `N=3` (2323A), `N=5` (OR 1320), `N=6,7` (2249A) | On-controller Lua script |
+
+### 7.3 LeCroy 3420/10 CFD Configuration (Inside `config/camac_crate.json`)
+
+The physical and programmable configuration of the laboratory **LeCroy 3420/10** (station `N = 20`) is stored inside the `"cfd_3420"` module entry of `config/camac_crate.json` and parsed directly by `programs/modules/lecroy_3420.{c,h}` (no duplicate config file).
+
+The schema explicitly separates **read-only physical PCB metadata** (which requires opening the module and modifying resistors, delay-line taps, or jumpers, and is **never** written over CAMAC) from **CAMAC-programmable registers**:
+
+#### Physical / PCB Parameters (Metadata Only — Require Hardware Intervention)
+
+| Parameter | Current Lab Setting | Status / Meaning |
+| :--- | :--- | :--- |
+| Channels & input polarity | 16 channels, negative analog polarity, AC-coupled (750 ns) | Fixed hardware front-end (`datasheet/3420.pdf` p. 9) |
+| Input impedance | `50 Ω` (`R13` and `R21` installed) | 10-pin SIP 100 Ω bussed networks installed on PCB (remove `R13`/`R21` for 100 Ω twisted-pair inputs) |
+| Constant fraction (`f`) | `33.33 %` (`1/3`) nominal: `Rf1 = 100 Ω`, `Rf2 = 200 Ω`, `Rt = 100 Ω` | Factory nominal DIP-adapter values (`f = Rf1 / (Rf1 + Rf2)`, `Rf1 + Rf2 = 300 Ω`); **pending physical verification** (`verified: false`) |
+| Delay lines | `Data Delay Devices 1505-10B` (available taps: `2, 4, 6, 8, 10 ns`) | **`10 ns` selected on all 16 channels** as an initial baseline; **pending experimental optimization** (`optimized: false`) via `t_delay = (1 - f) * t_rise` |
+| Jumper `J1` | **Upper** position → Charge outputs in **NIM (`-16 mA`)** mode | Overrides TQC current-sink mode; Charge outputs deliver standard NIM pulses |
+| Jumper `J2` | **Rear** position → Internal ECL termination **enabled** | Provides internal load for unused differential ECL discriminator outputs |
+
+#### CAMAC-Programmable Parameters (Written by `L3420InitFromConfig`)
+
+| Parameter | CAMAC Command | Valid Range / Encoding | Default in `config/camac_crate.json` |
+| :--- | :--- | :--- | :--- |
+| Individual channel thresholds (`0..15`) | `F(16) A(0..15)` / `F(0) A(0..15)` | 8-bit DAC on `W1..W8` / `R1..R8`: `0` to `-1.4 V` (`5.5 mV`/step; recommended `>= 20 mV`) | `40.0 mV` on all 16 channels |
+| Channel mask | `F(17) A(0)` / `F(1) A(0)` | 16-bit word on `W1..W16` / `R1..R16` (bit `i = 1` masks channel `i`, `0` unmasks; `Z` clears mask) | `0x0000` (all unmasked) |
+| Dead Time & Output Width | `F(17) A(1)` / `F(1) A(1)` | `W1..W4` Dead Time (`0..15`), `W5..W8` Width (`0..15`): `0x0 = 25 ns`, `0xF = 250 ns` (~16 ns steps). **Constraint: `Dead Time >= Output Width`** | `250 ns` / `250 ns` (`0xFF`) |
+| Time-to-Charge (TQC) current | `F(17) A(2)` / `F(1) A(2)` | 8-bit DAC on `W1..W8` / `R1..R8`: `0..10 mA` (`40 µA`/step). Programmed on power-up for deterministic state; overridden on Charge outputs while `J1 = upper` (NIM mode) | `10.0 mA` (DAC `250`) |
+
+#### Runtime Configuration & Initialization Example (Zero Hardcoded IPs or Slots)
+
+```c
+CamacCrateConfig crate;
+L3420Config cfd;
+
+if (CamacConfigLoad(NULL, &crate) == 0) {
+    CamacConfigPrint(&crate);
+    short cid = CamacInitFromConfig(&crate); /* Connects to controller.network.ip */
+
+    /* Configure dual 2249A slots from crate inventory (N=18, N=19) */
+    L2249ASetSlots(CamacConfigGetSlotById(&crate, "qdc_2249a_1"),
+                   CamacConfigGetSlotById(&crate, "qdc_2249a_2"));
+
+    /* Load 3420/10 metadata + registers from the same config/camac_crate.json (N=20) */
+    if (L3420LoadConfigFile(NULL, &cfd) == 0) {
+        L3420PrintConfig(&cfd);
+        L3420InitFromConfig(cid, 0, &cfd); /* card=0 uses effective_n from JSON (N=20) */
+    }
+}
+```
 
 ---
 
@@ -545,16 +601,17 @@ All acquisition programs write plain-text ASCII files (tab- or space-delimited) 
 | :--- | :--- | :--- |
 | `programs/crate_lib/crate_lib/crate_lib.{c,h}` | **Implemented (Vendor v3.01)** | Production transport library. Minor defect: `CMDR()` reads from `sock_bin` instead of `sock_ascii`. |
 | `programs/modules/caen_c111c.{c,h}` | **Implemented** | Core C111C helpers work. `LgenGetFrec()` return expression has operator-precedence/unit error (`1./(mult_per+1.)*93.1` instead of Hz); `Lisr()` exits the IRQ thread after 1 event. |
-| `programs/modules/lecroy_2249A.{c,h}` | **Implemented** | `Lread`, `Lreadall`, `LreadBLOCK`, `LenableLAM`, `LdisableLAM` implemented. `Lreadf()` intends to convert 10-bit counts to pC (`(dato & 1023) * 256 / 1024`), but due to C operator precedence `dato&(1023)*256/1024` evaluates as `dato & 255`; `QDCn1=20`, `QDCn2=22` are hardcoded. |
+| `programs/modules/camac_config.{c,h}` | **Implemented** | Pure-C runtime loader for `config/camac_crate.json` (crate inventory, C111C IP/ports, physical slot occupancy vs. effective `N`, driver mapping, and `CamacInitFromConfig`). |
+| `programs/modules/lecroy_2249A.{c,h}` | **Implemented** | `Lread`, `Lreadall`, `LreadallSlots`, `LreadBLOCK`, `LreadBLOCKSlot`, `LenableLAM`, `LdisableLAM`, and runtime `L2249ASetSlots()` (defaults updated to `18`/`19`). `Lreadf()` still has the legacy C precedence bug (`dato&(1023)*256/1024`). |
 | `programs/modules/lecroy_2551.{c,h}` | **Implemented** | 24-bit read (`F(0)`), read-and-clear (`F(2)`), and clear (`F(9)`) via `CFSA`. LAM and test-increment (`F(8)`, `F(24)`, `F(25)`, `F(26)`) are not implemented. |
 | `programs/modules/lecroy_8501.{c,h}` | **Implemented (Complete)** | Implements all CAMAC functions from the LeCroy 8501 manual: Modes 1–4 (`F(26) A(0..3)`), LAM enable/disable/test/read/clear (`F(26) A(4)`, `F(24)`, `F(8)`, `F(0) A(2)`, `F(10) A(0..2)`), 3-speed frequencies + Low/High range (`F(16) A(2)/A(3)`), `f2`/`f3` pulse counts (`F(16) A(0)/A(1)`, `F(0) A(0)/A(1)`), initiate (`F(25)`), and clear (`F(9)`). |
-| `programs/modules/lecroy_3420.{c,h}` | **Implemented (Complete)** | Implements all LeCroy 3420 CFD CAMAC functions: per-channel 8-bit thresholds (`F(0)`/`F(16)`), 16-bit Mask (`F(1)`/`F(17) A(0)`), Dead Time & Width (`F(1)`/`F(17) A(1)`), TQC current (`F(1)`/`F(17) A(2)`), Test (`F(25)`), physical-unit helpers, and manual power-up defaults. |
+| `programs/modules/lecroy_3420.{c,h}` | **Implemented (Complete)** | Implements all LeCroy 3420 CFD CAMAC functions (`F(0)`/`F(16)` thresholds, `F(1)`/`F(17) A(0..2)` Mask/Dead Time/Width/TQC, `F(25)` Test), physical-unit helpers, and pure-C JSON integration (`L3420LoadConfigFile`, `L3420InitFromConfig`, `L3420PrintConfig`) reading directly from `config/camac_crate.json`. |
 | `programs/modules/lecroy_4300B.{c,h}` | **Implemented (Complete)** | Implements all LeCroy 4300B FERA CAMAC functions: Status Register (`F(0)`/`F(16)`), 8-bit Pedestal Memory (`F(1)`/`F(17)`), random and Q-stop sequential readout (`F(2)`) with compressed-packet decoder, LAM (`F(8)`/`F(10)`/`CLE`), Clear (`F(9)`), and TRV Test (`F(25)`). |
 | `programs/modules/lecroy_2228A.{c,h}` | **Implemented (Complete)** | Implements all LeCroy 2228A Octal TDC CAMAC functions: non-destructive read (`F(0)`), read/clear (`F(2)`), LAM (`F(8)`/`F(10)`/`F(24)`/`F(26)`), Clear (`F(9)`), internal Test (`F(25)`), and counts-to-ns conversion for 100/200/500 ns ranges. |
 | `programs/modules/OR_1320.{c,h}` | **Implemented (Complete)** | Implements all 12 CAMAC functions from the CES OR 1320 manual (`F(0)`, `F(6)`, `F(7)`, `F(8)`, `F(9)`, `F(10)`, `F(16)`, `F(18)`, `F(21)`, `F(24)`, `F(25)`, `F(26)`) via `CSSA`. |
 | `programs/modules/lecroy_2323A.{c,h}` | **Experimental / Partial** | `LGateStart()` sends `F(25) A(0..1)` per datasheet; `LsetGateFORMYCASE()` still hardcodes 100 ns gate + 100 ns delay, and `LreadGate()` has swapped `printf` arguments (`gate, add`). |
 | `activity/na22activity.c` | **Implemented (Legacy Driver)** | Full coincidence + dead-time Na-22 DAQ; depends on legacy monolithic `lecroy_2249A.c` and hardcoded IP/slots. |
-| `espectros/espectro.c` | **Experimental / In-Progress** | Modified to test `OR_1320` on slot `21`; IRQ acquisition is commented out, `CRCLOSE(CID)` is called twice, and `IRQHandler` uses `F=18, N=21` instead of `F=2, N=11`. |
+| `espectros/espectro.c` | **Experimental / In-Progress** | Reads controller IP and CES OR 1320 slot dynamically from `config/camac_crate.json`; IRQ acquisition loop remains commented out while testing `OR_1320` pulse outputs. |
 | `jsm/src/jsm.{c,h}` | **Implemented (Vendor rel 1.0)** | Functional CLI tool for C111C Lua script management. |
 | `jsm/*.lua` & `jsm/server.cc` | **Experimental** | Hardcoded IPs/slots; `jsm/espectro.lua` line 6 contains non-ASCII curly quotes (`’\n’`); `server.cc` reads fixed 86-byte chunks. |
 | `programs/measure/espectro.c` | **Broken / Obsolete** | Invalid C callback call `CRIRQ(CID, data=Lisr)`. |
@@ -562,7 +619,7 @@ All acquisition programs write plain-text ASCII files (tab- or space-delimited) 
 
 ### 12.2 Repository-Wide Technical Limitations
 
-- **Hardcoded configuration**: Crate IPs, slot numbers (`N`), and channel subaddresses (`A`) are embedded in source files rather than loaded from CLI flags or config files.
+- **Legacy hardcoded configuration**: While active drivers (`programs/modules/camac_config.{c,h}`, `lecroy_3420.{c,h}`, `lecroy_2249A.{c,h}`) and `espectros/espectro.c` now load IP and station numbers from `config/camac_crate.json`, older legacy programs (`activity/na22activity.c`, `programs/measure/`, `jsm/*.lua`) still hardcode historical crate IPs and slots.
 - **Duplicate source trees**: `activity/Lecroy/crate_lib/` duplicates `programs/crate_lib/`, and `activity/Lecroy/2249A/lecroy_2249A.{c,h}` duplicates the code refactored into `programs/modules/`.
 - **Non-portable `fopen` mode**: Multiple programs open output files with `fopen(filename, "wr")` (non-standard mode; accepted by glibc as `"w"`).
 - **Pre-existing tracked binaries**: Several compiled binaries, `.o` files, swap files (`.test.c.swp`), and logs (`CAENGECO2020SubscrFail_System.log`, `jsm/hola.log`) remain tracked from earlier commits; `.gitignore` prevents new ones from being added.

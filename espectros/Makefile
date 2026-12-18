@@ -1,9 +1,9 @@
 #-*-makefile-*-
 binaries = spectra
 #libPath = /opt/caen/c111c/crate_lib/crate_lib
-libPath = /home/xplus/camac/programs/crate_lib/crate_lib
-libPath_modules = /home/xplus/camac/programs/modules
-source = espectro.c $(libPath)/crate_lib.c $(libPath_modules)/lecroy_2249A.c $(libPath_modules)/caen_c111c.c $(libPath_modules)/OR_1320.c
+libPath = ../programs/crate_lib/crate_lib
+libPath_modules = ../programs/modules
+source = espectro.c $(libPath)/crate_lib.c $(libPath_modules)/lecroy_2249A.c $(libPath_modules)/caen_c111c.c $(libPath_modules)/OR_1320.c $(libPath_modules)/camac_config.c
 obj = $(source:.c=.o)
 
 all: compile
@@ -29,6 +29,9 @@ caen_c111c.o: $(libPath_modules)/caen_c111c.c
 	$(CC) -c -o $@ $^
 
 OR_1320.o: $(libPath_modules)/OR_1320.c
+	$(CC) -c -o $@ $^
+
+camac_config.o: $(libPath_modules)/camac_config.c
 	$(CC) -c -o $@ $^
 
 clean:

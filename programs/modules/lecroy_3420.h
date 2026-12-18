@@ -41,6 +41,59 @@
 #define CFD_3420_DEADTIME_MASK  0x0F    /* R1-R4 / W1-W4                         */
 #define CFD_3420_WIDTH_MASK     0xF0    /* R5-R8 / W5-W8                         */
 #define CFD_3420_WIDTH_SHIFT    4
+#define CFD_3420_DELAY_TAPS     5       /* 5 equally spaced taps on 1505-xB SIP  */
+
+/*
+ * Physical / PCB hardware metadata (NOT programmable via CAMAC).
+ * Changing any of these parameters requires opening the module and modifying
+ * resistors, SIP networks, delay line taps, or internal jumpers J1/J2.
+ */
+typedef struct {
+	char model[32];                             /* e.g. "3420/10"                        */
+	short channels;                             /* 16 channels                           */
+	char analog_input_polarity[16];             /* "negative"                            */
+	char input_coupling[16];                    /* "AC"                                  */
+	int input_impedance_ohm;                    /* 50 ohm (R13 & R21 installed) or 100   */
+	unsigned char r13_r21_installed;            /* 1 = installed (50 ohm), 0 = removed   */
+	double nominal_fraction_percent;            /* 33.33 % (f = 1/3 nominal)             */
+	int rf1_ohm;                                /* Nominal 100 ohm                       */
+	int rf2_ohm;                                /* Nominal 200 ohm                       */
+	int rt_ohm;                                 /* Nominal 100 ohm                       */
+	unsigned char resistors_verified;           /* 0 = nominal pending verification      */
+	char delay_line_model[64];                  /* e.g. "Data Delay Devices 1505-10B"    */
+	int available_taps_ns[CFD_3420_DELAY_TAPS]; /* e.g. {2, 4, 6, 8, 10}                 */
+	int selected_delay_ns[CFD_3420_CHANNELS];   /* Per-channel tap in ns (initial: 10 ns)*/
+	unsigned char delay_optimized;              /* 0 = initial pending experimental opt. */
+	char j1_position[16];                       /* "upper" (NIM) or "lower" (TQC)        */
+	char charge_output_mode[16];                /* "NIM" or "TQC"                        */
+	char j2_position[16];                       /* "rear" (ECL term.) or "front" (ext.)  */
+	unsigned char ecl_internal_termination;     /* 1 = J2 rear, 0 = J2 front             */
+} L3420PhysicalMetadata;
+
+/*
+ * CAMAC-programmable register configuration.
+ * Written to the module via F(16) A(0..15) and F(17) A(0..2).
+ */
+typedef struct {
+	short slot_n;                               /* Crate slot N (1..23), 0 = caller arg  */
+	double thresholds_mv[CFD_3420_CHANNELS];    /* Per-channel threshold magnitude (mV)  */
+	unsigned short mask;                        /* 16-bit mask (1=masked, 0=unmasked)    */
+	int dead_time_ns;                           /* 25..250 ns (must be >= output_width)  */
+	int output_width_ns;                        /* 25..250 ns                            */
+	double tqc_current_ma;                      /* 0.0..10.0 mA (40 uA steps)            */
+} L3420CamacConfig;
+
+/* Combined module configuration: read-only PCB metadata + CAMAC registers */
+typedef struct {
+	L3420PhysicalMetadata physical;
+	L3420CamacConfig camac;
+} L3420Config;
+
+/* Configuration loading, inspection, and CAMAC initialization */
+void   L3420GetDefaultConfig(L3420Config *cfg);
+short  L3420LoadConfigFile(const char *filepath, L3420Config *cfg);
+short  L3420InitFromConfig(short CID, short card, const L3420Config *cfg);
+void   L3420PrintConfig(const L3420Config *cfg);
 
 /* Threshold registers: F(0) A(0..15) & F(16) A(0..15) */
 short  L3420ReadThreshold(short CID, short card, short channel);

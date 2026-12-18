@@ -27,6 +27,14 @@
 #include "lecroy_2249A.h"
 
 unsigned int datos[24];
+short qdc_slot_1 = QDCn1;
+short qdc_slot_2 = QDCn2;
+
+/* Configure both 2249A station numbers at runtime (e.g. from config/camac_crate.json) */
+void L2249ASetSlots(short slot1, short slot2){
+	if (slot1 >= 1 && slot1 <= 23) qdc_slot_1 = slot1;
+	if (slot2 >= 1 && slot2 <= 23) qdc_slot_2 = slot2;
+}
 
 short LenableLAM(short CID, short card){
 	short res;
@@ -120,12 +128,12 @@ float Lreadf(short CID, short card, short add){		/*it is exactly the same functi
 	
 }
 
-short Lreadall(short CID){		
+short LreadallSlots(short CID, short slot1, short slot2){
 	short res;
 	short i;
 	CRATE_OP op;
 	op.F=2;				//Function F(2) of 2249A to Read Registers erasing them
-	op.N=QDCn1;
+	op.N=slot1;
 		
 	for (i=0; i<12;i++)
 	{		//para todos los canales
@@ -137,7 +145,7 @@ short Lreadall(short CID){
 		}
 		datos[i]=op.DATA;
 	}
-	op.N=QDCn2;
+	op.N=slot2;
 	for (i=0; i<12;i++)
 	{		//para todos los canales
 		op.A=i;
@@ -151,19 +159,22 @@ short Lreadall(short CID){
 	return 0;		//deletes the overflow bit to see the data correctly
 }
 
-short LreadBLOCK(short CID){		
+short Lreadall(short CID){
+	return LreadallSlots(CID, qdc_slot_1, qdc_slot_2);
+}
+
+short LreadBLOCKSlot(short CID, short start_slot, short num_words){
 //	unsigned int blk_transf_buf[12];	
 	BLK_TRANSF_INFO blk_info;	
 	short res;
-	int block_data_size=24;
-	int total_data_size=block_data_size;
 	blk_info.opcode=OP_BLKSA;
 	blk_info.F=2;				
-	blk_info.N=QDCn1;
+	blk_info.N=start_slot;
 	blk_info.A=0;	
 	blk_info.timeout=0;
-	blk_info.blksize=block_data_size;
-	blk_info.totsize=total_data_size;
+	blk_info.blksize=num_words;
+	blk_info.totsize=num_words;
+	blk_info.ascii_transf=0;
 //	res=BLKTRANSF(CID,&blk_info,blk_transf_buf);
 	res=BLKTRANSF(CID,&blk_info,datos);
 		if (res<0){
@@ -171,6 +182,10 @@ short LreadBLOCK(short CID){
 			return -1;
 		}
 	return 0;		
+}
+
+short LreadBLOCK(short CID){
+	return LreadBLOCKSlot(CID, qdc_slot_1, 24);
 }
 
 

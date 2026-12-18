@@ -2,6 +2,7 @@
 #include "lecroy_2249A.h"
 #include "caen_c111c.h"
 #include "OR_1320.h"
+#include "camac_config.h"
 #include <time.h>
 #include <math.h>
 #include <stdlib.h>
@@ -73,10 +74,27 @@ void *IRQHandler(short CID, short irq_type, unsigned int irq_data){
 int main(int argc,char *argv[]){
 
 CRATE_INFO crInfo;
+CamacCrateConfig crate_cfg;
+const char *config_path = (argc > 1) ? argv[1] : NULL;
+short nim_slot, qdc1_slot, qdc2_slot;
 total_data_size=block_data_size;
 cmd_res[32]='\0';
-	if ( (CID=Linit("192.168.1.105"))<0 ){		/*Linit needs CAMAC IP. CID is return from function Linit in Lecroy 2249A driver, output negative is error*/
-			printf("couldn't initialize device at ip: 192.168.1.105\n");
+	if (CamacConfigLoad(config_path, &crate_cfg) < 0){
+			printf("couldn't load CAMAC crate configuration (set CAMAC_CONFIG or pass path as argv[1])\n");
+			return 1;
+	}
+	qdc1_slot = CamacConfigGetSlotById(&crate_cfg, "qdc_2249a_1");
+	qdc2_slot = CamacConfigGetSlotById(&crate_cfg, "qdc_2249a_2");
+	if (qdc1_slot > 0 && qdc2_slot > 0){
+			L2249ASetSlots(qdc1_slot, qdc2_slot);
+	}
+	nim_slot = CamacConfigGetSlotById(&crate_cfg, "nim_out_or1320");
+	if (nim_slot < 0){
+			printf("couldn't resolve CES OR 1320 slot from crate configuration\n");
+			return 1;
+	}
+	if ( (CID=CamacInitFromConfig(&crate_cfg))<0 ){
+			printf("couldn't initialize device at ip: %s\n", crate_cfg.controller_ip);
 			return 0;
 	}
 	printf("CID: %d\n",CID);		/*if Linit is successful, it returns CAMAC assigned ID*/
@@ -86,8 +104,8 @@ cmd_res[32]='\0';
 	//res=CRIRQ(CID,(IRQ_CALLBACK)IRQHandler);
 	//CRGET(CID,&crInfo);
 	//pthread_join(crInfo.irq_tid,NULL);
-    LEnableNimOutPulse(CID, 21);
-    LSetNimOutPulse(CID, 21,0xFFFF);
+	LEnableNimOutPulse(CID, nim_slot);
+	LSetNimOutPulse(CID, nim_slot, 0xFFFF);
 
 	
 	float rate=events/(float)((int)time(NULL)-t0);
@@ -96,8 +114,9 @@ cmd_res[32]='\0';
 	printf("Elapsed time: %d Average Adquisition Rate: %5.2f\n",(int)time(NULL)-t0,rate);
 
 	//this lines will close connection with CAMAC, it needs CID
-	printf("CRCLOSE %d\n",CRCLOSE(CID));
-	if ( (CRCLOSE(CID))<0 ){
+	res = CRCLOSE(CID);
+	printf("CRCLOSE %d\n", res);
+	if (res < 0){
 			printf("couldn't close connection\n");
 			return 1;	}	
 	return 0;

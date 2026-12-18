@@ -319,3 +319,529 @@ short L3420InitDefaults(short CID, short card){
 	printf("3420 initialized to manual defaults in card %d\n", card);
 	return 0;
 }
+
+/* =========================================================================
+ * Persistent JSON configuration helpers (zero external library dependencies)
+ * ========================================================================= */
+
+/* Find the value pointer right after `"key" :` within [begin, end) */
+static const char *L3420JsonFindKey(const char *begin, const char *end, const char *key){
+	char pattern[96];
+	const char *p;
+	size_t plen;
+
+	if (begin == NULL || end == NULL || begin >= end || key == NULL) return NULL;
+	snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+	plen = strlen(pattern);
+
+	p = begin;
+	while (p < end){
+		p = strstr(p, pattern);
+		if (p == NULL || p >= end) return NULL;
+		p += plen;
+		while (p < end && isspace((unsigned char)*p)) p++;
+		if (p < end && *p == ':'){
+			p++;
+			while (p < end && isspace((unsigned char)*p)) p++;
+			return p;
+		}
+	}
+	return NULL;
+}
+
+/* Locate matching '{' ... '}' object bounds for a named JSON object key */
+static int L3420JsonFindObject(const char *begin, const char *end, const char *key,
+                               const char **obj_begin, const char **obj_end){
+	const char *p = L3420JsonFindKey(begin, end, key);
+	int depth = 0;
+	int in_str = 0;
+
+	if (p == NULL || p >= end || *p != '{') return -1;
+	*obj_begin = p;
+	while (p < end){
+		if (*p == '"' && (p == *obj_begin || *(p - 1) != '\\')){
+			in_str = !in_str;
+		} else if (!in_str){
+			if (*p == '{') depth++;
+			else if (*p == '}'){
+				depth--;
+				if (depth == 0){
+					*obj_end = p + 1;
+					return 0;
+				}
+			}
+		}
+		p++;
+	}
+	return -1;
+}
+
+static int L3420JsonParseString(const char *begin, const char *end, const char *key,
+                                char *out, size_t out_size){
+	const char *p = L3420JsonFindKey(begin, end, key);
+	size_t i = 0;
+	if (p == NULL || p >= end || *p != '"') return -1;
+	p++;
+	while (p < end && *p != '"' && i + 1 < out_size){
+		out[i++] = *p++;
+	}
+	out[i] = '\0';
+	return 0;
+}
+
+static int L3420JsonParseBool(const char *begin, const char *end, const char *key,
+                              unsigned char *out){
+	const char *p = L3420JsonFindKey(begin, end, key);
+	if (p == NULL || p >= end) return -1;
+	if ((size_t)(end - p) >= 4 && strncmp(p, "true", 4) == 0){
+		*out = 1;
+		return 0;
+	}
+	if ((size_t)(end - p) >= 5 && strncmp(p, "false", 5) == 0){
+		*out = 0;
+		return 0;
+	}
+	return -1;
+}
+
+static int L3420JsonParseInt(const char *begin, const char *end, const char *key, int *out){
+	const char *p = L3420JsonFindKey(begin, end, key);
+	char *ep = NULL;
+	long val;
+	if (p == NULL || p >= end) return -1;
+	val = strtol(p, &ep, 0);
+	if (ep == p) return -1;
+	*out = (int)val;
+	return 0;
+}
+
+static int L3420JsonParseDouble(const char *begin, const char *end, const char *key, double *out){
+	const char *p = L3420JsonFindKey(begin, end, key);
+	char *ep = NULL;
+	double val;
+	if (p == NULL || p >= end) return -1;
+	val = strtod(p, &ep);
+	if (ep == p) return -1;
+	*out = val;
+	return 0;
+}
+
+static int L3420JsonParseMask(const char *begin, const char *end, const char *key,
+                              unsigned short *out){
+	const char *p = L3420JsonFindKey(begin, end, key);
+	char *ep = NULL;
+	unsigned long val;
+	if (p == NULL || p >= end) return -1;
+	if (*p == '"') p++; /* Accept either "0x0000" or numeric 0 */
+	val = strtoul(p, &ep, 0);
+	if (ep == p) return -1;
+	*out = (unsigned short)(val & 0xFFFF);
+	return 0;
+}
+
+static int L3420JsonParseIntArray(const char *begin, const char *end, const char *key,
+                                  int *arr, int expected_len){
+	const char *p = L3420JsonFindKey(begin, end, key);
+	char *ep = NULL;
+	int i;
+	if (p == NULL || p >= end || *p != '[') return -1;
+	p++;
+	for (i=0; i<expected_len; i++){
+		while (p < end && (isspace((unsigned char)*p) || *p == ',')) p++;
+		if (p >= end || *p == ']') return -1;
+		arr[i] = (int)strtol(p, &ep, 0);
+		if (ep == p) return -1;
+		p = ep;
+	}
+	return 0;
+}
+
+static int L3420JsonParseDoubleArray(const char *begin, const char *end, const char *key,
+                                     double *arr, int expected_len){
+	const char *p = L3420JsonFindKey(begin, end, key);
+	char *ep = NULL;
+	int i;
+	if (p == NULL || p >= end || *p != '[') return -1;
+	p++;
+	for (i=0; i<expected_len; i++){
+		while (p < end && (isspace((unsigned char)*p) || *p == ',')) p++;
+		if (p >= end || *p == ']') return -1;
+		arr[i] = strtod(p, &ep);
+		if (ep == p) return -1;
+		p = ep;
+	}
+	return 0;
+}
+
+/*
+ * Populate L3420Config with the documented LeCroy 3420/10 physical metadata
+ * and safe manual CAMAC power-up defaults (40 mV, mask 0x0000, 250 ns, 10 mA).
+ */
+void L3420GetDefaultConfig(L3420Config *cfg){
+	int i;
+	static const int default_taps[CFD_3420_DELAY_TAPS] = {2, 4, 6, 8, 10};
+
+	if (cfg == NULL) return;
+	memset(cfg, 0, sizeof(L3420Config));
+
+	/* Physical / PCB metadata (NOT programmable via CAMAC) */
+	strncpy(cfg->physical.model, "3420/10", sizeof(cfg->physical.model) - 1);
+	cfg->physical.channels = CFD_3420_CHANNELS;
+	strncpy(cfg->physical.analog_input_polarity, "negative", sizeof(cfg->physical.analog_input_polarity) - 1);
+	strncpy(cfg->physical.input_coupling, "AC", sizeof(cfg->physical.input_coupling) - 1);
+	cfg->physical.input_impedance_ohm = 50;
+	cfg->physical.r13_r21_installed = 1;
+	cfg->physical.nominal_fraction_percent = 33.33;
+	cfg->physical.rf1_ohm = 100;
+	cfg->physical.rf2_ohm = 200;
+	cfg->physical.rt_ohm = 100;
+	cfg->physical.resistors_verified = 0;
+	strncpy(cfg->physical.delay_line_model, "Data Delay Devices 1505-10B",
+	        sizeof(cfg->physical.delay_line_model) - 1);
+	for (i=0; i<CFD_3420_DELAY_TAPS; i++){
+		cfg->physical.available_taps_ns[i] = default_taps[i];
+	}
+	for (i=0; i<CFD_3420_CHANNELS; i++){
+		cfg->physical.selected_delay_ns[i] = 10;
+	}
+	cfg->physical.delay_optimized = 0;
+	strncpy(cfg->physical.j1_position, "upper", sizeof(cfg->physical.j1_position) - 1);
+	strncpy(cfg->physical.charge_output_mode, "NIM", sizeof(cfg->physical.charge_output_mode) - 1);
+	strncpy(cfg->physical.j2_position, "rear", sizeof(cfg->physical.j2_position) - 1);
+	cfg->physical.ecl_internal_termination = 1;
+
+	/* CAMAC-programmable defaults (Manual p. 13; slot N=20 in current crate) */
+	cfg->camac.slot_n = 20;
+	for (i=0; i<CFD_3420_CHANNELS; i++){
+		cfg->camac.thresholds_mv[i] = 40.0;
+	}
+	cfg->camac.mask = 0x0000;
+	cfg->camac.dead_time_ns = 250;
+	cfg->camac.output_width_ns = 250;
+	cfg->camac.tqc_current_ma = 10.0;
+}
+
+/* Locate the cfd_3420 / 3420/10 module object inside a consolidated camac_crate.json */
+static int L3420FindModuleInCrate(const char *buf, const char *end,
+                                  const char **mod_b, const char **mod_e){
+	const char *p = L3420JsonFindKey(buf, end, "modules");
+	const char *cur;
+	int depth = 0, in_str = 0;
+
+	if (p == NULL || p >= end || *p != '[') return -1;
+	cur = p + 1;
+	while (cur < end){
+		while (cur < end && *cur != '{' && *cur != ']') cur++;
+		if (cur >= end || *cur == ']') return -1;
+
+		/* Find end of this module object */
+		const char *ob = cur;
+		const char *oe = NULL;
+		depth = 0;
+		in_str = 0;
+		while (cur < end){
+			if (*cur == '"' && (cur == ob || *(cur - 1) != '\\')){
+				in_str = !in_str;
+			} else if (!in_str){
+				if (*cur == '{') depth++;
+				else if (*cur == '}'){
+					depth--;
+					if (depth == 0){
+						oe = cur + 1;
+						break;
+					}
+				}
+			}
+			cur++;
+		}
+		if (oe == NULL) return -1;
+
+		{
+			char id_val[32] = {0};
+			char model_val[32] = {0};
+			L3420JsonParseString(ob, oe, "id", id_val, sizeof(id_val));
+			L3420JsonParseString(ob, oe, "model", model_val, sizeof(model_val));
+			if (strcmp(id_val, "cfd_3420") == 0 || strncmp(model_val, "3420", 4) == 0){
+				*mod_b = ob;
+				*mod_e = oe;
+				return 0;
+			}
+		}
+		cur = oe;
+	}
+	return -1;
+}
+
+/* Open config file using explicit path, CAMAC_CONFIG env var, or default relative paths */
+static FILE *L3420OpenConfigFile(const char *filepath, const char **used_path){
+	FILE *fp;
+	const char *env_path;
+
+	if (filepath != NULL && filepath[0] != '\0'){
+		*used_path = filepath;
+		return fopen(filepath, "rb");
+	}
+	env_path = getenv("CAMAC_CONFIG");
+	if (env_path != NULL && env_path[0] != '\0'){
+		fp = fopen(env_path, "rb");
+		if (fp != NULL){
+			*used_path = env_path;
+			return fp;
+		}
+	}
+	fp = fopen("config/camac_crate.json", "rb");
+	if (fp != NULL){
+		*used_path = "config/camac_crate.json";
+		return fp;
+	}
+	fp = fopen("../config/camac_crate.json", "rb");
+	if (fp != NULL){
+		*used_path = "../config/camac_crate.json";
+		return fp;
+	}
+	*used_path = "config/camac_crate.json";
+	return NULL;
+}
+
+/*
+ * Load LeCroy 3420/10 configuration from the consolidated config/camac_crate.json
+ * (pass filepath == NULL for auto-discovery via CAMAC_CONFIG or default paths).
+ * Also supports standalone 3420 JSON files. Returns 0 on success, -1 on error.
+ */
+short L3420LoadConfigFile(const char *filepath, L3420Config *cfg){
+	FILE *fp;
+	const char *used_path = NULL;
+	long fsize;
+	char *buf;
+	const char *scope_b, *scope_e;
+	const char *sec_b, *sec_e, *sub_b, *sub_e;
+	int tmp_int;
+
+	if (cfg == NULL){
+		printf("Error: NULL config passed to L3420LoadConfigFile\n");
+		return -1;
+	}
+
+	L3420GetDefaultConfig(cfg);
+
+	fp = L3420OpenConfigFile(filepath, &used_path);
+	if (fp == NULL){
+		printf("Error: Couldn't open 3420 config file: %s\n", used_path);
+		return -1;
+	}
+	if (fseek(fp, 0, SEEK_END) != 0 || (fsize = ftell(fp)) <= 0 || fseek(fp, 0, SEEK_SET) != 0){
+		fclose(fp);
+		printf("Error: Couldn't determine size of 3420 config file: %s\n", used_path);
+		return -1;
+	}
+	buf = (char *)malloc((size_t)fsize + 1);
+	if (buf == NULL){
+		fclose(fp);
+		printf("Error: Out of memory reading 3420 config file\n");
+		return -1;
+	}
+	if (fread(buf, 1, (size_t)fsize, fp) != (size_t)fsize){
+		free(buf);
+		fclose(fp);
+		printf("Error: Failed reading 3420 config file: %s\n", used_path);
+		return -1;
+	}
+	buf[fsize] = '\0';
+	fclose(fp);
+
+	/* If this is the consolidated camac_crate.json, narrow scope to the cfd_3420 entry */
+	if (L3420FindModuleInCrate(buf, buf + fsize, &scope_b, &scope_e) == 0){
+		L3420JsonParseString(scope_b, scope_e, "model", cfg->physical.model, sizeof(cfg->physical.model));
+		if (L3420JsonParseInt(scope_b, scope_e, "effective_n", &tmp_int) == 0){
+			cfg->camac.slot_n = (short)tmp_int;
+		}
+	} else {
+		scope_b = buf;
+		scope_e = buf + fsize;
+		if (L3420JsonFindObject(scope_b, scope_e, "module", &sec_b, &sec_e) == 0){
+			L3420JsonParseString(sec_b, sec_e, "model", cfg->physical.model, sizeof(cfg->physical.model));
+		}
+	}
+
+	/* Parse physical_hardware metadata (read-only; never written over CAMAC) */
+	if (L3420JsonFindObject(scope_b, scope_e, "physical_hardware", &sec_b, &sec_e) == 0){
+		if (L3420JsonParseInt(sec_b, sec_e, "channels", &tmp_int) == 0){
+			cfg->physical.channels = (short)tmp_int;
+		}
+		L3420JsonParseString(sec_b, sec_e, "analog_input_polarity",
+		                     cfg->physical.analog_input_polarity, sizeof(cfg->physical.analog_input_polarity));
+		L3420JsonParseString(sec_b, sec_e, "input_coupling",
+		                     cfg->physical.input_coupling, sizeof(cfg->physical.input_coupling));
+		L3420JsonParseInt(sec_b, sec_e, "input_impedance_ohm", &cfg->physical.input_impedance_ohm);
+		L3420JsonParseBool(sec_b, sec_e, "r13_r21_installed", &cfg->physical.r13_r21_installed);
+
+		if (L3420JsonFindObject(sec_b, sec_e, "constant_fraction", &sub_b, &sub_e) == 0){
+			L3420JsonParseDouble(sub_b, sub_e, "nominal_percent", &cfg->physical.nominal_fraction_percent);
+			L3420JsonParseInt(sub_b, sub_e, "rf1_ohm", &cfg->physical.rf1_ohm);
+			L3420JsonParseInt(sub_b, sub_e, "rf2_ohm", &cfg->physical.rf2_ohm);
+			L3420JsonParseInt(sub_b, sub_e, "rt_ohm", &cfg->physical.rt_ohm);
+			L3420JsonParseBool(sub_b, sub_e, "verified", &cfg->physical.resistors_verified);
+		}
+		if (L3420JsonFindObject(sec_b, sec_e, "delay_line", &sub_b, &sub_e) == 0){
+			L3420JsonParseString(sub_b, sub_e, "model",
+			                     cfg->physical.delay_line_model, sizeof(cfg->physical.delay_line_model));
+			L3420JsonParseIntArray(sub_b, sub_e, "available_taps_ns",
+			                       cfg->physical.available_taps_ns, CFD_3420_DELAY_TAPS);
+			if (L3420JsonParseIntArray(sub_b, sub_e, "per_channel_delay_ns",
+			                           cfg->physical.selected_delay_ns, CFD_3420_CHANNELS) != 0){
+				if (L3420JsonParseInt(sub_b, sub_e, "selected_delay_ns", &tmp_int) == 0){
+					int i;
+					for (i=0; i<CFD_3420_CHANNELS; i++){
+						cfg->physical.selected_delay_ns[i] = tmp_int;
+					}
+				}
+			}
+			L3420JsonParseBool(sub_b, sub_e, "optimized", &cfg->physical.delay_optimized);
+		}
+		if (L3420JsonFindObject(sec_b, sec_e, "jumpers", &sub_b, &sub_e) == 0){
+			const char *j_b, *j_e;
+			if (L3420JsonFindObject(sub_b, sub_e, "J1", &j_b, &j_e) == 0){
+				L3420JsonParseString(j_b, j_e, "position",
+				                     cfg->physical.j1_position, sizeof(cfg->physical.j1_position));
+				L3420JsonParseString(j_b, j_e, "charge_output_mode",
+				                     cfg->physical.charge_output_mode, sizeof(cfg->physical.charge_output_mode));
+			}
+			if (L3420JsonFindObject(sub_b, sub_e, "J2", &j_b, &j_e) == 0){
+				L3420JsonParseString(j_b, j_e, "position",
+				                     cfg->physical.j2_position, sizeof(cfg->physical.j2_position));
+				L3420JsonParseBool(j_b, j_e, "ecl_internal_termination",
+				                   &cfg->physical.ecl_internal_termination);
+			}
+		}
+	}
+
+	/* Parse camac_programmable section (required) */
+	if (L3420JsonFindObject(scope_b, scope_e, "camac_programmable", &sec_b, &sec_e) != 0){
+		free(buf);
+		printf("Error: Missing 'camac_programmable' section for 3420 in %s\n", used_path);
+		return -1;
+	}
+	if (L3420JsonParseInt(sec_b, sec_e, "slot_n", &tmp_int) == 0 && tmp_int > 0){
+		cfg->camac.slot_n = (short)tmp_int;
+	}
+	L3420JsonParseDoubleArray(sec_b, sec_e, "thresholds_mv",
+	                          cfg->camac.thresholds_mv, CFD_3420_CHANNELS);
+	L3420JsonParseMask(sec_b, sec_e, "mask", &cfg->camac.mask);
+	L3420JsonParseInt(sec_b, sec_e, "dead_time_ns", &cfg->camac.dead_time_ns);
+	L3420JsonParseInt(sec_b, sec_e, "output_width_ns", &cfg->camac.output_width_ns);
+	L3420JsonParseDouble(sec_b, sec_e, "tqc_current_ma", &cfg->camac.tqc_current_ma);
+
+	free(buf);
+	return 0;
+}
+
+/*
+ * Program ONLY the CAMAC-programmable registers from cfg->camac.
+ * Physical hardware metadata in cfg->physical is NEVER written to CAMAC; it is
+ * used only for operator diagnostics and mode awareness (e.g. J1 in NIM mode).
+ * If card <= 0, uses cfg->camac.slot_n. Enforces Dead Time >= Output Width.
+ */
+short L3420InitFromConfig(short CID, short card, const L3420Config *cfg){
+	short slot;
+	short ch;
+
+	if (cfg == NULL){
+		printf("Error: NULL config passed to L3420InitFromConfig\n");
+		return -1;
+	}
+
+	slot = (card > 0) ? card : cfg->camac.slot_n;
+	if (slot < 1 || slot > 23){
+		printf("Error: Invalid CAMAC slot %d for 3420 initialization (expected 1..23)\n", slot);
+		return -1;
+	}
+
+	if (cfg->camac.dead_time_ns < cfg->camac.output_width_ns){
+		printf("Error: 3420 Dead Time (%d ns) < Output Width (%d ns); manual requires Dead Time >= Width\n",
+		       cfg->camac.dead_time_ns, cfg->camac.output_width_ns);
+		return -1;
+	}
+
+	/* 1. F(16) A(0..15): Program individual 8-bit channel thresholds */
+	for (ch=0; ch<CFD_3420_CHANNELS; ch++){
+		if (L3420SetThresholdMv(CID, slot, ch, cfg->camac.thresholds_mv[ch]) < 0){
+			return -1;
+		}
+	}
+
+	/* 2. F(17) A(0): Program 16-bit channel mask register */
+	if (L3420WriteMask(CID, slot, cfg->camac.mask) < 0){
+		return -1;
+	}
+
+	/* 3. F(17) A(1): Program common Dead Time (W1-W4) and Output Width (W5-W8) */
+	if (L3420SetDeadTimeWidthNs(CID, slot, cfg->camac.dead_time_ns, cfg->camac.output_width_ns) < 0){
+		return -1;
+	}
+
+	/* 4. F(17) A(2): Program common 8-bit TQC DAC register */
+	if (L3420SetTQCMa(CID, slot, cfg->camac.tqc_current_ma) < 0){
+		return -1;
+	}
+
+	printf("LeCroy %s (slot N=%d) CAMAC registers initialized.\n", cfg->physical.model, slot);
+	if (strcmp(cfg->physical.charge_output_mode, "NIM") == 0){
+		printf("Note: J1=%s -> Charge outputs are in NIM (-16 mA) mode; TQC DAC (%.2f mA) does not drive TQC current.\n",
+		       cfg->physical.j1_position, cfg->camac.tqc_current_ma);
+	}
+	if (!cfg->physical.resistors_verified){
+		printf("Note: Physical Rf1/Rf2/Rt (%d/%d/%d ohm, %.2f%%) are nominal factory values pending PCB verification.\n",
+		       cfg->physical.rf1_ohm, cfg->physical.rf2_ohm, cfg->physical.rt_ohm,
+		       cfg->physical.nominal_fraction_percent);
+	}
+	if (!cfg->physical.delay_optimized){
+		printf("Note: Delay line (%s, ch0=%d ns) is an initial baseline pending experimental optimization.\n",
+		       cfg->physical.delay_line_model, cfg->physical.selected_delay_ns[0]);
+	}
+	return 0;
+}
+
+/* Print a structured summary separating physical PCB metadata from CAMAC registers */
+void L3420PrintConfig(const L3420Config *cfg){
+	int i;
+	if (cfg == NULL) return;
+
+	printf("=== LeCroy %s Configuration ===\n", cfg->physical.model);
+	printf("[Physical / PCB Metadata - NOT CAMAC Programmable]\n");
+	printf("  Channels            : %d (%s polarity, %s coupled)\n",
+	       cfg->physical.channels, cfg->physical.analog_input_polarity, cfg->physical.input_coupling);
+	printf("  Input impedance     : %d ohm (R13/R21 %s)\n",
+	       cfg->physical.input_impedance_ohm,
+	       cfg->physical.r13_r21_installed ? "installed" : "removed");
+	printf("  Constant fraction   : %.2f%% (Rf1=%d, Rf2=%d, Rt=%d ohm) [%s]\n",
+	       cfg->physical.nominal_fraction_percent,
+	       cfg->physical.rf1_ohm, cfg->physical.rf2_ohm, cfg->physical.rt_ohm,
+	       cfg->physical.resistors_verified ? "verified" : "nominal - pending verification");
+	printf("  Delay line          : %s (taps: %d,%d,%d,%d,%d ns; ch0=%d ns) [%s]\n",
+	       cfg->physical.delay_line_model,
+	       cfg->physical.available_taps_ns[0], cfg->physical.available_taps_ns[1],
+	       cfg->physical.available_taps_ns[2], cfg->physical.available_taps_ns[3],
+	       cfg->physical.available_taps_ns[4], cfg->physical.selected_delay_ns[0],
+	       cfg->physical.delay_optimized ? "optimized" : "initial - pending optimization");
+	printf("  Jumper J1           : %s (Charge outputs: %s)\n",
+	       cfg->physical.j1_position, cfg->physical.charge_output_mode);
+	printf("  Jumper J2           : %s (ECL internal termination: %s)\n",
+	       cfg->physical.j2_position,
+	       cfg->physical.ecl_internal_termination ? "enabled" : "disabled");
+
+	printf("[CAMAC Programmable Registers]\n");
+	printf("  Slot N              : %d%s\n", cfg->camac.slot_n,
+	       (cfg->camac.slot_n == 0) ? " (passed at runtime)" : "");
+	printf("  Mask (F17 A0)       : 0x%04X\n", cfg->camac.mask);
+	printf("  Dead Time (F17 A1)  : %d ns (code %u)\n",
+	       cfg->camac.dead_time_ns, L3420NsToCode(cfg->camac.dead_time_ns));
+	printf("  Width (F17 A1)      : %d ns (code %u)\n",
+	       cfg->camac.output_width_ns, L3420NsToCode(cfg->camac.output_width_ns));
+	printf("  TQC Current (F17 A2): %.2f mA\n", cfg->camac.tqc_current_ma);
+	printf("  Thresholds (F16 A0-15) [mV]:");
+	for (i=0; i<CFD_3420_CHANNELS; i++){
+		if (i % 8 == 0) printf("\n    ");
+		printf("ch%02d=%.1f ", i, cfg->camac.thresholds_mv[i]);
+	}
+	printf("\n");
+}
