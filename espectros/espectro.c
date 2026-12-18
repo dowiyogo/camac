@@ -75,63 +75,28 @@ int main(int argc,char *argv[]){
 CRATE_INFO crInfo;
 total_data_size=block_data_size;
 cmd_res[32]='\0';
-	
-	if (argc>3){		/*There are not arguments for input in this executable file*/
-		printf("you just can insert only two parameters \n\
-			spectra [<num_events>] [<filename>]\n"); 
-		return 0;
-	}
-	else if(argc>2){
-		sprintf(filename,"%s",argv[2]);	
-		events=atoi(argv[1]);
-		}
-	else if(argc>1){
-		sprintf(filename,"datos.txt");
-		chn=0;
-		events=atoi(argv[1]);
-
-	}
-	else {
-		sprintf(filename,"datos.txt");
-		events=DEFAULT_EVENTS;
-	}
-
-	//putchar('\n');
-	if( !(outfile=fopen(filename,"wr")) ){	/*If file can't be opened for writting, fopen returns NULL, that's why if is true if fopen is NULL*/
-			printf("couldn't open file: %s\n",filename);
-			return 0;
-	}
-	
 	if ( (CID=Linit("192.168.1.105"))<0 ){		/*Linit needs CAMAC IP. CID is return from function Linit in Lecroy 2249A driver, output negative is error*/
 			printf("couldn't initialize device at ip: 192.168.1.105\n");
 			return 0;
 	}
-
-	
 	printf("CID: %d\n",CID);		/*if Linit is successful, it returns CAMAC assigned ID*/
 
 	printf("Event to be measured: %d\n",events);
-//	fprintf(outfile,"#SiPm1\tSiPm2\tPMT\n");
-//	fprintf(outfile,"#PMT1\tTARGET\tPMT2\n");
-	fprintf(outfile,"#PMT1\n");
 	t0=(int)time(NULL);
 	//res=CRIRQ(CID,(IRQ_CALLBACK)IRQHandler);
 	//CRGET(CID,&crInfo);
 	//pthread_join(crInfo.irq_tid,NULL);
     LEnableNimOutPulse(CID, 21);
     LSetNimOutPulse(CID, 21,0xFFFF);
+
 	
 	float rate=events/(float)((int)time(NULL)-t0);
 	putchar('\n');	
 
-	if( fclose(outfile)){	//fclose returns EOF if it fails. In C every value BUT 0 are TRUE. Closing datosoff
-		printf("couldn't close file: %s\n",filename);
-		return 1;
-	}
 	printf("Elapsed time: %d Average Adquisition Rate: %5.2f\n",(int)time(NULL)-t0,rate);
 
 	//this lines will close connection with CAMAC, it needs CID
-	//printf("CRCLOSE %d\n",CRCLOSE(CID));
+	printf("CRCLOSE %d\n",CRCLOSE(CID));
 	if ( (CRCLOSE(CID))<0 ){
 			printf("couldn't close connection\n");
 			return 1;	}	
