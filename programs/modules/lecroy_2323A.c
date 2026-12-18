@@ -98,9 +98,10 @@ int LsetGateFORMYCASE(short CID, short card, short add){
 short LGateStart(short CID, short card, short add){
 	short res;
 	CRATE_OP op;			
-	op.F=26;			
+	op.F=25;			
 	op.A=add;				
-	op.N=card;			
+	op.N=card;
+	op.DATA=0;
 	res=CFSA(CID,&op);		
 	if (res<0){			
 		printf("Error: Couldn't start gate\n");
