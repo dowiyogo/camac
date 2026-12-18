@@ -1,0 +1,51 @@
+# Compiled object files, libraries, and debug artifacts
+*.o
+*.a
+*.so
+*.so.*
+*.out
+*.exe
+*.gdb
+core
+core.*
+
+# Compiled project binaries (Makefile targets)
+espectros/spectra
+espectros/rootprogram
+espectros/rootdraw
+espectros/livespectrum
+activity/na22
+activity/rootprogram
+activity/histo_rimsky
+activity/livespectrum
+activity/Lecroy/clock/read_clock
+activity/Lecroy/clock/test_function
+**/jenet_*_lx
+jsm/jsm
+jsm/socket
+programs/first/pGen
+programs/measure/spectra
+programs/test/mTest
+
+# Logs and generated ROOT/runtime files
+*.log
+*.root
+
+# Editor temporary, swap, and OS files
+*~
+*.swp
+*.swo
+.*.swp
+.*.swo
+.DS_Store
+Thumbs.db
+
+# Environment files and credentials
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*credentials*
+*secret*
